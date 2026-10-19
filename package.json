@@ -1,0 +1,10 @@
+{
+  "name": "sei-speedtest",
+  "version": "1.0.0",
+  "description": "TR-143 speed/latency test server for CPE speed tests (download, upload, UDP Echo Plus)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}
