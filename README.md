@@ -1,7 +1,8 @@
-# SEI TR-143 test server
+# SEI speed test server
 
-The far end for the speed tests the ACS runs on CPEs (Manual, CAF, Next Level), and for UDP latency tests later.
-It is one Node.js file with no dependencies.
+The far end for the TR-143 speed tests the ACS runs on customer gateways: Manual, CAF and Next Level.
+It is also ready for UDP latency tests. One Node.js file, no dependencies, installed with one command on
+a cloud server.
 
 | What | URL to put in ACS Settings |
 |---|---|
@@ -10,58 +11,64 @@ It is one Node.js file with no dependencies.
 | Health check | `http://<server>/health` |
 | Latency (UDP Echo Plus) | UDP port 8007 |
 
-* **Upload answering:** an upload is answered only after every byte has arrived. A server that replies straight away gives "413 bytes in 0.3 ms" results.
-* **Download data:** random data, so nothing on the path can compress it.
-* **Time-based tests:** a CPE stopping mid-download is normal (e.g. `TimeBasedTestDuration = 12`). For those, use a download file big enough to outlast the test, e.g. `10GB.bin` for 2 Gb plans.
-* **Log:** each test writes one line (client, bytes, ms, Mbps) to the journal: `journalctl -u sei-speedtest -f`.
-* **Capacity:** on loopback it moves about 30 Gbps down and 9 Gbps up, so the network port is the limit, not the software.
+## Install on a cloud server
 
-## Install (either location)
+You need Ubuntu 22.04+ or Debian 12+, ideally in an FCC-designated IXP city, with an unmetered port.
 
 ```bash
-apt-get install -y nodejs            # Node 18 or newer
-mkdir -p /opt/sei-speedtest && cp server.js /opt/sei-speedtest/
-cp sei-speedtest.service /etc/systemd/system/
-systemctl daemon-reload && systemctl enable --now sei-speedtest
-curl -o /dev/null -w '%{speed_download}\n' http://localhost/download/1GB.bin
+git clone https://github.com/cabledogs/speedtest
+cd speedtest
+sudo ./install.sh --allow "203.0.113.0/22, 198.51.100.0/24, 2001:db8::/32"
 ```
 
-## Option A (recommended): run it on a server in the IXP city
+Replace the `--allow` ranges with **your customer IP ranges** (the public addresses your gateways use).
+Without `--allow`, anyone on the internet can use your box's bandwidth.
 
-Rent a server in the FCC-designated IXP metro nearest your customers, with an unmetered port at least as fast as
-your fastest plan, and install the test server on it as above. Then point the CAF and Next Level server lists at it.
+The installer:
+1. **Node.js:** installs it if needed (18 or newer).
+2. **Program:** copies it to `/opt/sei-speedtest`.
+3. **Service:** creates the `sei-speedtest` system service. It starts at boot, restarts if it stops, and runs with no special privileges.
+4. **Settings:** writes `/etc/sei-speedtest.env`.
+5. **Network tuning:** BBR congestion control and large TCP buffers, so one connection can reach multi-gigabit speeds.
+6. **Firewall:** opens TCP 80 and UDP 8007 in `ufw` or `firewalld` if one is active.
+7. **Check:** runs a self-test, then prints the exact line to paste into **ACS Settings → Speed test servers**:
+   ```
+   SEI-IXP | http://<server IP>/download/10GB.bin | http://<server IP>/upload
+   ```
 
-## Option B: keep the server at the home office, route the traffic out through the IXP and back
+**Also open TCP 80 and UDP 8007 inbound in the cloud provider's firewall / security group.**
 
+To check it from a PC on your network:
+```bash
+curl -o /dev/null -w '%{speed_download}\n' http://<server IP>/download/1GB.bin    # bytes/second
+head -c 200000000 /dev/zero | curl -s -T - http://<server IP>/upload               # "received 200000000 bytes"
 ```
-CPE ──► SEI network ──► internet ──► IXP box (public IP) ══WireGuard══► home office test server
-CPE ◄── SEI network ◄── internet ◄── IXP box             ◄═════════════ (replies return the same way)
-```
 
-You still need the small IXP-city box, but it only forwards traffic. CPEs are pointed at the **IXP box's** public IP.
+## Day to day
 
-1. On the IXP box, run `tunnel/ixp-box-setup.sh`. It installs WireGuard and prints its public key.
-2. At the home office, run `IXP_PUBKEY=<that key> IXP_ENDPOINT=<IXP box IP> tunnel/home-office-setup.sh`. It prints the home key.
-3. On the IXP box, run `HOME_PUBKEY=<home key> tunnel/ixp-box-setup.sh`.
-4. Install the test server at the home office (above).
-5. In the IXP provider's firewall, open UDP 51820 (WireGuard), TCP 80 and UDP 8007.
+| | |
+|---|---|
+| Status | `systemctl status sei-speedtest` |
+| Live log (one line per test: client, bytes, time, Mbps) | `journalctl -u sei-speedtest -f` |
+| Change settings | edit `/etc/sei-speedtest.env`, then `systemctl restart sei-speedtest` |
+| Change allowed ranges | `sudo ./install.sh --allow "<CIDRs>"` |
+| Update | `git pull && sudo ./install.sh` (your settings are kept) |
+| Remove | `sudo ./install.sh --uninstall` |
 
-The home office connects out, so nothing needs opening there. TCP 80 and UDP 8007 arriving at the IXP box are
-forwarded through the tunnel. The source is rewritten to the box's tunnel address, so replies are forced back
-through the tunnel and out of the IXP city.
-
-**Things to know about option B:**
-* **Uplink load:** every test crosses your internet uplink twice, out to the IXP box and back to the office. A 2 Gb download test is 2 Gb outbound and 2 Gb inbound at the same time.
-* **Throughput ceiling:** the IXP box's port and CPU (WireGuard encryption) cap the throughput. Size it for your fastest plan.
-* **Measured path:** latency covers customer → IXP → home office. That's longer, so stricter than customer → IXP.
-* **Compliance:** USAC describes the test server as "located at" an FCC-designated IXP. Confirm with your compliance contact that a forwarded setup is acceptable before relying on it for CAF reporting. Option A doesn't have that question.
-* **Client IPs:** the home server's log shows the tunnel address, not customer IPs. The IXP box's own logs, or the ACS, show which CPE tested.
-
-## Environment settings
+### Settings (`/etc/sei-speedtest.env`)
 
 | Variable | Default | |
 |---|---|---|
+| `ALLOW` | blank (anyone) | Comma-separated CIDRs that may test, IPv4 and/or IPv6. `/health` is always open. |
 | `HTTP_PORT` | 80 | |
-| `UDP_PORT` | 8007 | 0 turns UDP echo off |
-| `BIND` | 0.0.0.0 | |
+| `UDP_PORT` | 8007 | UDP Echo Plus for latency tests; 0 turns it off |
+| `BIND` | `::` | All IPv4 and IPv6 addresses. Falls back to IPv4 only on servers without IPv6. |
 | `LOG` | 1 | 0 = no per-test log lines |
+
+## Notes
+
+* **Uploads:** an upload is answered only after every byte has arrived. A plain web server that replies straight away makes gateways report "413 bytes in 0.3 ms".
+* **Download data:** random, so nothing on the path can compress it and inflate results.
+* **Time-based tests:** a gateway stopping mid-download is normal (e.g. `TimeBasedTestDuration = 12` on the SDG8612). Use a download file big enough to outlast the test: `10GB.bin` covers 2 Gb plans for 12 s+.
+* **Port speed:** the server's network port is the limit. The software does about 30 Gbps down and 7–10 Gbps up locally. Testing 2 Gb plans at full speed needs more than a 1 Gbps port.
+* **Hand-run option:** on non-Debian systems run it directly: `HTTP_PORT=80 ALLOW="…" node server.js` (Node 18+).
