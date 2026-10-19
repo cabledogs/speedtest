@@ -11,21 +11,51 @@
 // Unlike a plain static web server, an upload is answered only after every byte has been received,
 // so a CPE can't "finish" an upload test after sending just the request headers.
 //
-// Settings (environment): HTTP_PORT (80), UDP_PORT (8007, 0 = off), BIND (0.0.0.0), LOG (1 = one line per test)
+// Settings (environment, normally /etc/sei-speedtest.env):
+//   HTTP_PORT (80), UDP_PORT (8007, 0 = off), BIND (:: = all IPv4 + IPv6), LOG (1 = one line per test),
+//   ALLOW = comma-separated CIDRs allowed to test, e.g. "203.0.113.0/24, 2001:db8::/32" (blank = anyone)
 const http = require('http');
 const dgram = require('dgram');
 const crypto = require('crypto');
 
 const HTTP_PORT = Number(process.env.HTTP_PORT || 80);
 const UDP_PORT = Number(process.env.UDP_PORT ?? 8007);
-const BIND = process.env.BIND || '0.0.0.0';
+const BIND = process.env.BIND || '::';
 const LOG = process.env.LOG !== '0';
+
+// ---- client allowlist (so an open unmetered box can't be used by strangers) ----
+function parseIp(ip) {
+  ip = String(ip || '').trim().replace(/^::ffff:(?=\d+\.)/i, '');
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) {
+    const p = ip.split('.').map(Number);
+    return p.some(x => x > 255) ? null : { v: 4, n: p.reduce((a, x) => (a << 8n) | BigInt(x), 0n) };
+  }
+  if (!ip.includes(':')) return null;
+  let [head, tail] = ip.split('::');
+  const h = head ? head.split(':') : [], t = tail !== undefined && tail ? tail.split(':') : [];
+  if (tail === undefined && h.length !== 8) return null;
+  const groups = [...h, ...Array(8 - h.length - t.length).fill('0'), ...t];
+  if (groups.length !== 8 || groups.some(g => !/^[0-9a-f]{1,4}$/i.test(g))) return null;
+  return { v: 6, n: groups.reduce((a, g) => (a << 16n) | BigInt(parseInt(g, 16)), 0n) };
+}
+const ALLOW = String(process.env.ALLOW || '').split(/[\s,]+/).filter(Boolean).map(c => {
+  const [ip, bits] = c.split('/'); const a = parseIp(ip);
+  if (!a) { console.error(`ALLOW: ignoring bad entry "${c}"`); return null; }
+  const width = a.v === 4 ? 32 : 128; const b = bits === undefined ? width : Number(bits);
+  const mask = b === 0 ? 0n : ((1n << BigInt(width)) - 1n) ^ ((1n << BigInt(width - b)) - 1n);
+  return { v: a.v, mask, net: a.n & mask };
+}).filter(Boolean);
+const allowed = ip => {
+  if (!ALLOW.length) return true;
+  const a = parseIp(ip); if (!a) return false;
+  return ALLOW.some(r => r.v === a.v && (a.n & r.mask) === r.net);
+};
 const MAX_DOWNLOAD = 100 * 1024 ** 3; // 100 GB cap per request
 
 // 4 MB of random data, sent over and over: random so nothing on the path can compress it
 const CHUNK = crypto.randomBytes(4 * 1024 * 1024);
 const log = (...a) => LOG && console.log(new Date().toISOString(), ...a);
-const peer = req => (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+const peer = req => String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
 const rate = (bytes, ms) => (ms > 0 ? (bytes * 8 / (ms / 1000) / 1e6).toFixed(1) : '?');
 
 function parseSize(name) {
@@ -68,6 +98,10 @@ function upload(req, res) {
 const server = http.createServer((req, res) => {
   const path = decodeURIComponent((req.url || '/').split('?')[0]);
   if ((req.method === 'GET' || req.method === 'HEAD') && path === '/health') { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('ok\n'); }
+  if (!allowed(req.socket.remoteAddress)) {
+    log(`refused ${req.socket.remoteAddress} ${req.method} ${path} (not in ALLOW)`);
+    res.writeHead(403, { 'Content-Type': 'text/plain', Connection: 'close' }); return res.end('forbidden\n');
+  }
   const dl = path.match(/^\/download\/([^/]+)$/);
   if (dl && (req.method === 'GET' || req.method === 'HEAD')) {
     const size = parseSize(dl[1]);
@@ -79,16 +113,24 @@ const server = http.createServer((req, res) => {
   res.end('SEI TR-143 test server\n  GET /download/10GB.bin\n  POST|PUT /upload\n');
 });
 server.requestTimeout = 0; server.headersTimeout = 60000; server.keepAliveTimeout = 5000; server.timeout = 0;
-server.listen(HTTP_PORT, BIND, () => console.log(`HTTP test server on ${BIND}:${HTTP_PORT}  (download: /download/<size>.bin, upload: /upload)`));
+// "::" (IPv4 + IPv6) falls back to IPv4 only on hosts with IPv6 disabled
+let httpBind = BIND;
+server.on('error', e => {
+  if (e.code === 'EAFNOSUPPORT' && httpBind === '::') { console.log('IPv6 not available - listening on IPv4 only'); httpBind = '0.0.0.0'; return server.listen(HTTP_PORT, httpBind); }
+  console.error('HTTP:', e.message); process.exit(1);
+});
+server.listen(HTTP_PORT, BIND, () => console.log(`HTTP test server on [${httpBind}]:${HTTP_PORT}  (download: /download/<size>.bin, upload: /upload)${ALLOW.length ? `, allowed: ${process.env.ALLOW}` : ', open to everyone (set ALLOW to restrict)'}`));
 
 // UDP Echo Plus (TR-143 Appendix A): the first 20 bytes are TestGenSN, TestRespSN, TestRespRecvTimeStamp,
 // TestRespReplyTimeStamp, TestRespReplyFailureCount (uint32, network order, timestamps in microseconds).
 // The server fills in the last four and returns the packet. Shorter packets are echoed unchanged (RFC 862).
 if (UDP_PORT) {
-  const udp = dgram.createSocket('udp4'); let respSN = 0;
+  const udpStart = bind => {
+  const udp = dgram.createSocket(bind.includes(':') ? { type: 'udp6', ipv6Only: false } : 'udp4'); let respSN = 0;
   const usec = () => Number((process.hrtime.bigint() / 1000n) & 0xffffffffn);
   udp.on('message', (msg, rinfo) => {
     const recv = usec();
+    if (!allowed(rinfo.address)) return;
     const out = Buffer.from(msg);
     if (out.length >= 20) {
       out.writeUInt32BE(respSN = (respSN + 1) >>> 0, 4);
@@ -98,8 +140,13 @@ if (UDP_PORT) {
     }
     udp.send(out, rinfo.port, rinfo.address);
   });
-  udp.on('error', e => console.error('UDP echo:', e.message));
-  udp.bind(UDP_PORT, BIND, () => console.log(`UDP Echo Plus on ${BIND}:${UDP_PORT}`));
+  udp.on('error', e => {
+    if (e.code === 'EAFNOSUPPORT' && bind === '::') { udp.close(); return udpStart('0.0.0.0'); }
+    console.error('UDP echo:', e.message);
+  });
+  udp.bind(UDP_PORT, bind, () => console.log(`UDP Echo Plus on [${bind}]:${UDP_PORT}`));
+  };
+  udpStart(BIND);
 }
 
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { server.close(); process.exit(0); });
