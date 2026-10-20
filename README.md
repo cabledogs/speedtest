@@ -73,6 +73,18 @@ head -c 200000000 /dev/zero | curl -s -T - http://<server IP>/upload            
 * **Port speed:** the server's network port is the limit. The software does about 30 Gbps down and 7–10 Gbps up locally. Testing 2 Gb plans at full speed needs more than a 1 Gbps port.
 * **Hand-run option:** on non-Debian systems run it directly: `HTTP_PORT=80 ALLOW="…" node server.js` (Node 18+).
 
+## Run it on Amazon Lightsail
+
+[`lightsail/`](lightsail/) creates this server on AWS in one command, at a fixed monthly price with data
+included (from $5–7 a month for 50 CAF subscribers on 100 Mbps tiers). It's in us-east-1 (Ashburn, Washington DC metro),
+with a static IP and the ports opened: `ALLOW="…" ./deploy.sh`. See [lightsail/README.md](lightsail/README.md).
+
+## Check a server
+
+`./check.sh <server>` tests a server the way a gateway's TR-143 diagnostics use it, e.g. the SDG8612.
+It runs a time-based download over several connections, a time-based PUT upload, a fixed-size chunked POST
+(which must be fully received before the reply), and UDP Echo Plus. Run it from an address in `ALLOW`.
+
 ## CloudFront option
 
 [`cloudfront/`](cloudfront/) runs the same TR-143 download and upload tests on Amazon CloudFront instead of
