@@ -44,7 +44,7 @@
 <body>
 <main>
   <h1>CloudFront Speed Test</h1>
-  <p class="sub">Measures latency and download speed to your nearest CloudFront edge, and upload speed through CloudFront to the origin.</p>
+  <p class="sub">Measures latency and download speed to your nearest CloudFront edge, and upload speed through CloudFront to the S3 origin.</p>
 
   <section class="gauge">
     <div class="phase" id="phase">Ready</div>
@@ -75,8 +75,8 @@
 <script>
 const DOWNLOAD_FILE = "25MB.bin";
 const PING_FILE = "ping.txt";
-const UPLOAD_PATH = "upload";
-const UPLOAD_CHUNK = 2 * 1024 * 1024; // stays under the Lambda URL 6 MB payload limit after base64
+const UPLOAD_PATH = "upload/browser";
+const UPLOAD_CHUNK = 4 * 1024 * 1024; // each PUT is stored in S3 and expires after a day
 const WARMUP_MS = 1500;               // ignore TCP slow-start when computing the final result
 
 const $ = id => document.getElementById(id);
@@ -232,7 +232,7 @@ async function runUpload(durationMs, streams) {
       };
       xhr.onerror = () => { live.delete(xhr); reject(new Error("Upload failed: network error")); };
       xhr.onabort = () => { live.delete(xhr); resolve(); };
-      xhr.open("POST", UPLOAD_PATH + bust());
+      xhr.open("PUT", UPLOAD_PATH + bust());
       xhr.send(payload);
     });
   }

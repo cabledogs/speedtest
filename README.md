@@ -73,9 +73,9 @@ head -c 200000000 /dev/zero | curl -s -T - http://<server IP>/upload            
 * **Port speed:** the server's network port is the limit. The software does about 30 Gbps down and 7–10 Gbps up locally. Testing 2 Gb plans at full speed needs more than a 1 Gbps port.
 * **Hand-run option:** on non-Debian systems run it directly: `HTTP_PORT=80 ALLOW="…" node server.js` (Node 18+).
 
-## Browser speed test on CloudFront
+## CloudFront option
 
-[`cloudfront/`](cloudfront/) holds a separate, browser-based speed test that runs on Amazon CloudFront
-(S3 + CloudFront + a Lambda upload sink, deployed with one script). It measures latency, download and
-upload from a person's browser to the nearest CloudFront edge. It is not a TR-143 server for gateways.
-See [cloudfront/README.md](cloudfront/README.md).
+[`cloudfront/`](cloudfront/) runs the same TR-143 download and upload tests on Amazon CloudFront instead of
+your own server, plus a browser test page. Gateways test against their nearest CloudFront edge.
+It deploys with one script, `ALLOW="…" ./deploy.sh`. Limits compared with this server: fixed download sizes, uploads must be
+**HTTP PUT with Content-Length** (max 5 GB), and there's no UDP Echo Plus. See [cloudfront/README.md](cloudfront/README.md).

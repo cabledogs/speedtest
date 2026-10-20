@@ -1,5 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Browser speed test served from Amazon CloudFront (S3 for download/latency, Lambda URL sink for upload)
+Description: >-
+  Speed test on Amazon CloudFront: TR-143 download/upload URLs for gateways (plain HTTP)
+  and a browser test page. Everything is served from one private S3 bucket.
 
 Parameters:
   PriceClass:
@@ -7,6 +9,19 @@ Parameters:
     Default: PriceClass_All
     AllowedValues: [PriceClass_All, PriceClass_200, PriceClass_100]
     Description: Which CloudFront edge locations to use
+  AllowIPv4:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: IPv4 CIDRs allowed to test, e.g. 203.0.113.0/22,198.51.100.0/24. Leave both lists blank to allow anyone.
+  AllowIPv6:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: IPv6 CIDRs allowed to test, e.g. 2001:db8::/32
+
+Conditions:
+  HasIPv4: !Not [!Equals [!Join ['', !Ref AllowIPv4], '']]
+  HasIPv6: !Not [!Equals [!Join ['', !Ref AllowIPv6], '']]
+  HasAllowList: !Or [!Condition HasIPv4, !Condition HasIPv6]
 
 Resources:
   SiteBucket:
@@ -17,6 +32,13 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          # Upload test data is thrown away after a day.
+          - Id: expire-upload-test-data
+            Status: Enabled
+            Prefix: upload
+            ExpirationInDays: 1
 
   OriginAccessControl:
     Type: AWS::CloudFront::OriginAccessControl
@@ -27,59 +49,46 @@ Resources:
         SigningBehavior: always
         SigningProtocol: sigv4
 
-  # Upload sink: accepts a POST body, discards it, returns 200.
-  UploadFunctionRole:
-    Type: AWS::IAM::Role
+  # Optional client allowlist (the CloudFront equivalent of the server's ALLOW setting).
+  AllowIPv4Set:
+    Type: AWS::WAFv2::IPSet
+    Condition: HasAllowList
     Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal: { Service: lambda.amazonaws.com }
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV4
+      Addresses: !If [HasIPv4, !Ref AllowIPv4, []]
 
-  UploadFunction:
-    Type: AWS::Lambda::Function
+  AllowIPv6Set:
+    Type: AWS::WAFv2::IPSet
+    Condition: HasAllowList
     Properties:
-      Runtime: python3.13
-      Handler: index.handler
-      MemorySize: 256
-      Timeout: 15
-      Role: !GetAtt UploadFunctionRole.Arn
-      Code:
-        ZipFile: |
-          import json
-          def handler(event, context):
-              body = event.get("body") or ""
-              return {
-                  "statusCode": 200,
-                  "headers": {"content-type": "application/json", "cache-control": "no-store"},
-                  "body": json.dumps({"received": len(body)}),
-              }
+      Scope: CLOUDFRONT
+      IPAddressVersion: IPV6
+      Addresses: !If [HasIPv6, !Ref AllowIPv6, []]
 
-  UploadFunctionUrl:
-    Type: AWS::Lambda::Url
+  WebACL:
+    Type: AWS::WAFv2::WebACL
+    Condition: HasAllowList
     Properties:
-      AuthType: NONE
-      TargetFunctionArn: !GetAtt UploadFunction.Arn
-
-  UploadFunctionUrlPermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      FunctionName: !Ref UploadFunction
-      Action: lambda:InvokeFunctionUrl
-      Principal: '*'
-      FunctionUrlAuthType: NONE
-
-  UploadFunctionInvokePermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      FunctionName: !Ref UploadFunction
-      Action: lambda:InvokeFunction
-      Principal: '*'
-      InvokedViaFunctionUrl: true
+      Scope: CLOUDFRONT
+      DefaultAction: { Block: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub ${AWS::StackName}-acl
+      Rules:
+        - Name: allow-listed-clients
+          Priority: 0
+          Action: { Allow: {} }
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub ${AWS::StackName}-allowed
+          Statement:
+            OrStatement:
+              Statements:
+                - IPSetReferenceStatement: { Arn: !GetAtt AllowIPv4Set.Arn }
+                - IPSetReferenceStatement: { Arn: !GetAtt AllowIPv6Set.Arn }
 
   Distribution:
     Type: AWS::CloudFront::Distribution
@@ -91,17 +100,13 @@ Resources:
         IPV6Enabled: true
         PriceClass: !Ref PriceClass
         DefaultRootObject: index.html
+        WebACLId: !If [HasAllowList, !GetAtt WebACL.Arn, !Ref AWS::NoValue]
         Origins:
           - Id: s3
             DomainName: !GetAtt SiteBucket.RegionalDomainName
             OriginAccessControlId: !GetAtt OriginAccessControl.Id
             S3OriginConfig:
               OriginAccessIdentity: ''
-          - Id: upload
-            DomainName: !Select [2, !Split ['/', !GetAtt UploadFunctionUrl.FunctionUrl]]
-            CustomOriginConfig:
-              OriginProtocolPolicy: https-only
-              OriginSSLProtocols: [TLSv1.2]
         DefaultCacheBehavior:
           TargetOriginId: s3
           ViewerProtocolPolicy: redirect-to-https
@@ -110,16 +115,22 @@ Resources:
           # so ?r=<random> defeats the browser cache but still hits the edge cache.
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
         CacheBehaviors:
+          # TR-143 download files. Plain HTTP is allowed because gateways often can't do HTTPS
+          # and don't follow redirects.
+          - PathPattern: download/*
+            TargetOriginId: s3
+            ViewerProtocolPolicy: allow-all
+            Compress: false
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          # Upload sink: PUT goes straight into S3, which answers only after the whole body arrives.
           - PathPattern: upload*
-            TargetOriginId: upload
-            ViewerProtocolPolicy: https-only
+            TargetOriginId: s3
+            ViewerProtocolPolicy: allow-all
             Compress: false
             AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
             CachedMethods: [GET, HEAD]
             # Managed-CachingDisabled
             CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
-            # Managed-AllViewerExceptHostHeader
-            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
 
   SiteBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -128,13 +139,32 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
-          - Effect: Allow
+          - Sid: CloudFrontRead
+            Effect: Allow
             Principal: { Service: cloudfront.amazonaws.com }
             Action: s3:GetObject
             Resource: !Sub ${SiteBucket.Arn}/*
             Condition:
               StringEquals:
                 AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+          - Sid: CloudFrontUploadSink
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:PutObject
+            Resource:
+              - !Sub ${SiteBucket.Arn}/upload
+              - !Sub ${SiteBucket.Arn}/upload/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+          # Nobody reads back what was uploaded.
+          - Sid: NoReadingUploads
+            Effect: Deny
+            Principal: '*'
+            Action: s3:GetObject
+            Resource:
+              - !Sub ${SiteBucket.Arn}/upload
+              - !Sub ${SiteBucket.Arn}/upload/*
 
 Outputs:
   BucketName:
@@ -143,3 +173,7 @@ Outputs:
     Value: !Ref Distribution
   SpeedTestUrl:
     Value: !Sub https://${Distribution.DomainName}/
+  TR143DownloadUrl:
+    Value: !Sub http://${Distribution.DomainName}/download/10GB.bin
+  TR143UploadUrl:
+    Value: !Sub http://${Distribution.DomainName}/upload
