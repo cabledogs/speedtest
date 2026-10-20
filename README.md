@@ -72,3 +72,10 @@ head -c 200000000 /dev/zero | curl -s -T - http://<server IP>/upload            
 * **Time-based tests:** a gateway stopping mid-download is normal (e.g. `TimeBasedTestDuration = 12` on the SDG8612). Use a download file big enough to outlast the test: `10GB.bin` covers 2 Gb plans for 12 s+.
 * **Port speed:** the server's network port is the limit. The software does about 30 Gbps down and 7–10 Gbps up locally. Testing 2 Gb plans at full speed needs more than a 1 Gbps port.
 * **Hand-run option:** on non-Debian systems run it directly: `HTTP_PORT=80 ALLOW="…" node server.js` (Node 18+).
+
+## Browser speed test on CloudFront
+
+[`cloudfront/`](cloudfront/) holds a separate, browser-based speed test that runs on Amazon CloudFront
+(S3 + CloudFront + a Lambda upload sink, deployed with one script). It measures latency, download and
+upload from a person's browser to the nearest CloudFront edge. It is not a TR-143 server for gateways.
+See [cloudfront/README.md](cloudfront/README.md).

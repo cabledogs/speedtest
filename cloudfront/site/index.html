@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloudFront Speed Test</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #16181d; --muted: #646b78;
+    --line: #e2e5ea; --accent: #e8780c; --accent-ink: #ffffff; --bar: #f3d2b1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111317; --card: #1a1d23; --text: #eceef2; --muted: #9aa1ad;
+            --line: #2b2f37; --accent: #ff9a3c; --accent-ink: #1a1d23; --bar: #5a3b1d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 16px 48px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .gauge { background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+           padding: 28px 20px; text-align: center; }
+  .phase { color: var(--muted); font-size: .85rem; text-transform: uppercase; letter-spacing: .08em; min-height: 1.3em; }
+  .big { font-size: clamp(3rem, 14vw, 5.5rem); font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .unit { color: var(--muted); }
+  .progress { height: 6px; background: var(--line); border-radius: 3px; margin: 18px auto 0; max-width: 420px; overflow: hidden; }
+  .progress > div { height: 100%; width: 0; background: var(--accent); transition: width .2s linear; }
+  button { margin-top: 22px; background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 999px;
+           font: 600 1rem system-ui, sans-serif; padding: 12px 36px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 16px; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .stat .label { color: var(--muted); font-size: .8rem; }
+  .stat .value { font-size: 1.5rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .value small { font-size: .85rem; font-weight: 400; color: var(--muted); }
+  details { margin-top: 20px; color: var(--muted); font-size: .9rem; }
+  details label { display: inline-flex; gap: 6px; align-items: center; margin: 8px 16px 0 0; }
+  details input { width: 64px; }
+  canvas { width: 100%; height: 80px; display: block; margin-top: 16px; }
+  .err { color: #d33; margin-top: 12px; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>CloudFront Speed Test</h1>
+  <p class="sub">Measures latency and download speed to your nearest CloudFront edge, and upload speed through CloudFront to the origin.</p>
+
+  <section class="gauge">
+    <div class="phase" id="phase">Ready</div>
+    <div><span class="big" id="big">–</span> <span class="unit" id="unit">Mbps</span></div>
+    <canvas id="chart"></canvas>
+    <div class="progress"><div id="bar"></div></div>
+    <button id="start">Start test</button>
+    <div class="err" id="err"></div>
+  </section>
+
+  <div class="grid">
+    <div class="stat"><div class="label">Latency (median)</div><div class="value" id="ping">– <small>ms</small></div></div>
+    <div class="stat"><div class="label">Jitter</div><div class="value" id="jitter">– <small>ms</small></div></div>
+    <div class="stat"><div class="label">Download</div><div class="value" id="down">– <small>Mbps</small></div></div>
+    <div class="stat"><div class="label">Upload</div><div class="value" id="up">– <small>Mbps</small></div></div>
+    <div class="stat"><div class="label">Edge location</div><div class="value" id="pop">–</div></div>
+    <div class="stat"><div class="label">Edge cache</div><div class="value" id="cache">–</div></div>
+  </div>
+
+  <details>
+    <summary>Settings</summary>
+    <label>Duration (s) <input id="cfgDur" type="number" min="3" max="60" value="10"></label>
+    <label>Parallel streams <input id="cfgStreams" type="number" min="1" max="16" value="6"></label>
+    <label>Pings <input id="cfgPings" type="number" min="3" max="100" value="20"></label>
+  </details>
+</main>
+
+<script>
+const DOWNLOAD_FILE = "25MB.bin";
+const PING_FILE = "ping.txt";
+const UPLOAD_PATH = "upload";
+const UPLOAD_CHUNK = 2 * 1024 * 1024; // stays under the Lambda URL 6 MB payload limit after base64
+const WARMUP_MS = 1500;               // ignore TCP slow-start when computing the final result
+
+const $ = id => document.getElementById(id);
+const bust = () => `?r=${Math.random().toString(36).slice(2)}${Date.now()}`;
+const mbps = (bytes, ms) => (bytes * 8) / (ms / 1000) / 1e6;
+const fmt = v => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function setStat(id, value, unit) { $(id).innerHTML = `${value} <small>${unit}</small>`; }
+function setPhase(text, unit) { $("phase").textContent = text; $("unit").textContent = unit; }
+
+// ---------- live chart ----------
+const chart = { points: [], max: 1 };
+function drawChart() {
+  const c = $("chart"), dpr = devicePixelRatio || 1;
+  c.width = c.clientWidth * dpr; c.height = c.clientHeight * dpr;
+  const ctx = c.getContext("2d"), pts = chart.points;
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (pts.length < 2) return;
+  const css = getComputedStyle(document.documentElement);
+  const w = c.width, h = c.height, n = pts.length;
+  ctx.beginPath();
+  pts.forEach((v, i) => {
+    const x = (i / (n - 1)) * w, y = h - (v / chart.max) * (h - 4 * dpr);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.lineWidth = 2 * dpr; ctx.strokeStyle = css.getPropertyValue("--accent"); ctx.stroke();
+  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+  ctx.fillStyle = css.getPropertyValue("--bar"); ctx.globalAlpha = .5; ctx.fill(); ctx.globalAlpha = 1;
+}
+function resetChart() { chart.points = []; chart.max = 1; drawChart(); }
+
+// ---------- latency ----------
+async function runLatency(count) {
+  setPhase("Latency", "ms"); resetChart();
+  const samples = [];
+  for (let i = 0; i < count + 2; i++) {
+    const t0 = performance.now();
+    const res = await fetch(PING_FILE + bust(), { cache: "no-store" });
+    await res.arrayBuffer();
+    const rtt = performance.now() - t0;
+    if (i === 0) {
+      $("pop").textContent = res.headers.get("x-amz-cf-pop") || "unknown";
+    }
+    if (i < 2) continue; // first requests include connection setup
+    samples.push(rtt);
+    $("big").textContent = rtt.toFixed(0);
+    chart.points.push(rtt); chart.max = Math.max(chart.max, rtt * 1.2); drawChart();
+    $("bar").style.width = `${(samples.length / count) * 100}%`;
+    await sleep(50);
+  }
+  const sorted = [...samples].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)];
+  let jitter = 0;
+  for (let i = 1; i < samples.length; i++) jitter += Math.abs(samples[i] - samples[i - 1]);
+  jitter /= samples.length - 1;
+  setStat("ping", median.toFixed(1), "ms");
+  setStat("jitter", jitter.toFixed(1), "ms");
+}
+
+// ---------- throughput meter shared by download/upload ----------
+function makeMeter(durationMs, onTick) {
+  const m = { bytes: 0, start: performance.now(), warmBytes: null, warmT: null, lastBytes: 0, lastT: 0 };
+  m.lastT = m.start;
+  m.timer = setInterval(() => {
+    const now = performance.now(), elapsed = now - m.start;
+    if (m.warmBytes === null && elapsed >= WARMUP_MS) { m.warmBytes = m.bytes; m.warmT = now; }
+    const inst = mbps(m.bytes - m.lastBytes, now - m.lastT);
+    m.lastBytes = m.bytes; m.lastT = now;
+    $("bar").style.width = `${Math.min(100, (elapsed / durationMs) * 100)}%`;
+    onTick(inst);
+  }, 250);
+  m.finish = () => {
+    clearInterval(m.timer);
+    const now = performance.now();
+    return m.warmT !== null && now - m.warmT > 500
+      ? mbps(m.bytes - m.warmBytes, now - m.warmT)
+      : mbps(m.bytes, now - m.start);
+  };
+  return m;
+}
+
+function liveTick(inst) {
+  // smooth the big number a little so it is readable
+  const prev = chart.points.at(-1) ?? inst;
+  const shown = prev * 0.5 + inst * 0.5;
+  $("big").textContent = fmt(shown);
+  chart.points.push(shown); chart.max = Math.max(chart.max, shown * 1.15); drawChart();
+}
+
+// ---------- download ----------
+async function runDownload(durationMs, streams) {
+  setPhase("Download", "Mbps"); resetChart();
+  const meter = makeMeter(durationMs, liveTick);
+  const deadline = meter.start + durationMs;
+  const controller = new AbortController();
+  let cacheReported = false;
+
+  async function worker() {
+    while (performance.now() < deadline) {
+      const res = await fetch(DOWNLOAD_FILE + bust(), { cache: "no-store", signal: controller.signal });
+      if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
+      if (!cacheReported) {
+        cacheReported = true;
+        const xc = res.headers.get("x-cache") || "";
+        $("cache").textContent = /hit/i.test(xc) ? "Hit" : /miss/i.test(xc) ? "Miss" : (xc || "unknown");
+      }
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        meter.bytes += value.byteLength;
+      }
+    }
+  }
+
+  const stop = setTimeout(() => controller.abort(), durationMs);
+  try {
+    await Promise.all(Array.from({ length: streams }, worker));
+  } catch (e) {
+    if (e.name !== "AbortError") throw e;
+  } finally {
+    clearTimeout(stop);
+  }
+  const result = meter.finish();
+  setStat("down", fmt(result), "Mbps");
+  $("big").textContent = fmt(result);
+}
+
+// ---------- upload ----------
+function randomPayload(size) {
+  const buf = new Uint8Array(size);
+  for (let i = 0; i < size; i += 65536) crypto.getRandomValues(buf.subarray(i, i + 65536));
+  return new Blob([buf], { type: "application/octet-stream" });
+}
+
+async function runUpload(durationMs, streams) {
+  setPhase("Upload", "Mbps"); resetChart();
+  const payload = randomPayload(UPLOAD_CHUNK);
+  const meter = makeMeter(durationMs, liveTick);
+  const deadline = meter.start + durationMs;
+  const live = new Set();
+
+  function send() {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      let sent = 0;
+      live.add(xhr);
+      xhr.upload.onprogress = e => { meter.bytes += e.loaded - sent; sent = e.loaded; };
+      xhr.onload = () => {
+        live.delete(xhr);
+        xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`Upload failed: HTTP ${xhr.status}`));
+      };
+      xhr.onerror = () => { live.delete(xhr); reject(new Error("Upload failed: network error")); };
+      xhr.onabort = () => { live.delete(xhr); resolve(); };
+      xhr.open("POST", UPLOAD_PATH + bust());
+      xhr.send(payload);
+    });
+  }
+  async function worker() {
+    while (performance.now() < deadline) await send();
+  }
+
+  const stop = setTimeout(() => live.forEach(x => x.abort()), durationMs);
+  try {
+    await Promise.all(Array.from({ length: streams }, worker));
+  } finally {
+    clearTimeout(stop);
+  }
+  const result = meter.finish();
+  setStat("up", fmt(result), "Mbps");
+  $("big").textContent = fmt(result);
+}
+
+// ---------- orchestration ----------
+$("start").addEventListener("click", async () => {
+  const btn = $("start");
+  btn.disabled = true; $("err").textContent = ""; $("bar").style.width = "0";
+  ["ping", "jitter"].forEach(id => setStat(id, "–", "ms"));
+  ["down", "up"].forEach(id => setStat(id, "–", "Mbps"));
+  const dur = Math.max(3, +$("cfgDur").value || 10) * 1000;
+  const streams = Math.min(16, Math.max(1, +$("cfgStreams").value || 6));
+  const pings = Math.max(3, +$("cfgPings").value || 20);
+  try {
+    await runLatency(pings);
+    await runDownload(dur, streams);
+    await runUpload(dur, streams);
+    setPhase("Done", "Mbps");
+    $("big").textContent = $("down").firstChild.textContent.trim();
+    $("unit").textContent = "Mbps down";
+    $("bar").style.width = "100%";
+  } catch (e) {
+    $("err").textContent = e.message;
+    setPhase("Error", "");
+  } finally {
+    btn.disabled = false; btn.textContent = "Run again";
+  }
+});
+addEventListener("resize", drawChart);
+</script>
+</body>
+</html>
