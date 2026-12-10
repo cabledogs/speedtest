@@ -2,6 +2,10 @@
 //
 // GET  /downloads/stream    in-RAM incompressible object (default 2 GiB, sendfile)
 // GET  /downloads/<file>    static file from -dir, sendfile, Content-Length
+// GET  /downloads/<size>.bin a file of that size (e.g. 2500MB.bin, 1GB.bin) cut from the in-RAM object,
+//
+//	for CPEs that want a file name in the URL; a real file of that name in -dir wins
+//
 // PUT  /uploads/<name>      drain the body, then 200 OK
 // POST /uploads/<name>      same as PUT
 //
@@ -24,6 +28,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -38,6 +43,7 @@ func main() {
 	streamSize := flag.String("stream-size", "4GiB", "size of /downloads/stream")
 	idle := flag.Duration("idle-exit", 10*time.Minute, "exit after this long with no request (0 disables)")
 	uploadStatus := flag.Int("upload-status", 200, "status written after the upload body is fully read")
+	maxFileStr := flag.String("max-file", "20GB", "largest <size>.bin served (bigger names get 404)")
 	xferTimeout := flag.Duration("transfer-timeout", 30*time.Minute, "max time for one download or upload body (0 disables)")
 	flag.Parse()
 
@@ -45,6 +51,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("stream-size: %v", err)
 	}
+	mf, err := parseSize(*maxFileStr)
+	if err != nil {
+		log.Fatalf("max-file: %v", err)
+	}
+	maxFile := &mf
 	stream, err := buildStream(*streamPath, size)
 	if err != nil {
 		log.Fatalf("stream: %v", err)
@@ -86,7 +97,15 @@ func main() {
 	})
 	mux.HandleFunc("/downloads/", func(w http.ResponseWriter, r *http.Request) {
 		defer track(w)()
-		serveFile(w, r, *dlDir)
+		if serveFile(w, r, *dlDir) {
+			return
+		}
+		name := path.Base(r.URL.Path)
+		if n, ok := sizeFromName(name); ok && n <= *maxFile {
+			serveSized(w, r, *streamPath, size, n, name)
+			return
+		}
+		http.NotFound(w, r)
 	})
 	mux.HandleFunc("/uploads/", func(w http.ResponseWriter, r *http.Request) {
 		defer track(w)()
@@ -200,31 +219,104 @@ func serveStream(w http.ResponseWriter, r *http.Request, streamPath string) {
 	serveLogged(w, r, f, "stream.bin", time.Time{})
 }
 
-func serveFile(w http.ResponseWriter, r *http.Request, dir string) {
+// serveFile answers with a real file from dir and returns true, or returns false (nothing written) when there
+// is no such file, so the caller can try a <size>.bin name.
+func serveFile(w http.ResponseWriter, r *http.Request, dir string) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
-		return
+		return true
 	}
 	rel := strings.TrimPrefix(path.Clean(r.URL.Path), "/downloads/")
 	if rel == "" || rel == "." || strings.Contains(rel, "..") {
 		http.NotFound(w, r)
-		return
+		return true
 	}
 	full := filepath.Join(dir, filepath.FromSlash(rel))
 	f, err := os.Open(full)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return false
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || st.IsDir() {
-		http.NotFound(w, r)
-		return
+		return false
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	serveLogged(w, r, f, st.Name(), st.ModTime())
+	return true
+}
+
+// sizeFromName reads a size from a file name: 2500MB.bin, 1GB.bin, 500M.zip, 104857600.bin.
+// KB/MB/GB are powers of 1000; KiB/MiB/GiB (and bare K/M/G) are powers of 1024.
+var sizeName = regexp.MustCompile(`^([0-9]{1,15})([kKmMgG](?:i?[bB])?)?\.[A-Za-z0-9]{1,8}$`)
+
+func sizeFromName(name string) (int64, bool) {
+	m := sizeName.FindStringSubmatch(name)
+	if m == nil {
+		return 0, false
+	}
+	unit := strings.ToLower(m[2])
+	if unit == "k" || unit == "kib" {
+		unit = "1024"
+	}
+	var n int64
+	var err error
+	switch unit {
+	case "1024":
+		n, err = parseSize(m[1])
+		n *= 1024
+	case "kb":
+		n, err = parseSize(m[1])
+		n *= 1000
+	default:
+		n, err = parseSize(m[1] + unit)
+	}
+	return n, err == nil && n > 0
+}
+
+// serveSized sends n bytes of the in-RAM object as a file called name, looping over the object if n is bigger.
+// Each piece goes out with sendfile.
+func serveSized(w http.ResponseWriter, r *http.Request, streamPath string, objSize, n int64, name string) {
+	f, err := os.Open(streamPath)
+	if err != nil {
+		http.Error(w, "stream", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Content-Length", strconv.FormatInt(n, 10))
+	h.Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	h.Set("Cache-Control", "no-store")
+	h.Set("Accept-Ranges", "none")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	cw := &countingWriter{ResponseWriter: w}
+	start := time.Now()
+	for left := n; left > 0; {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			break
+		}
+		piece := left
+		if piece > objSize {
+			piece = objSize
+		}
+		sent, err := io.CopyN(cw, f, piece)
+		left -= sent
+		if err != nil {
+			break
+		}
+	}
+	el := time.Since(start)
+	status := "complete"
+	if cw.n < n {
+		status = "SHORT"
+	}
+	log.Printf("GET %s from %s %d/%d bytes in %s %.0f Mbit/s %s",
+		r.URL.Path, r.RemoteAddr, cw.n, n, el.Round(time.Millisecond), float64(cw.n*8)/el.Seconds()/1e6, status)
 }
 
 func serveUpload(w http.ResponseWriter, r *http.Request, status int) {

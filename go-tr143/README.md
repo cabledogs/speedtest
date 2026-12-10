@@ -5,10 +5,16 @@ ACS runs on single-connection gateways such as the SDG8612. Runs on Amazon Linux
 
 | What | URL to put in ACS Settings |
 |---|---|
-| Download | `http://<server>/downloads/stream` (in-memory test file, size set by `-stream-size`) |
-| Download, fixed files | `http://<server>/downloads/<file>` (files in `/var/www/tr143/downloads`) |
+| Download, by size (recommended) | `http://<server>/downloads/2500MB.bin` (any size: `125MB.bin`, `1GB.bin`, `2500MB.bin` …) |
+| Download, stream | `http://<server>/downloads/stream` (size set by `-stream-size`) |
+| Download, your own files | `http://<server>/downloads/<file>` (files in `/var/www/tr143/downloads`; a real file wins over a size name) |
 | Upload | `http://<server>/uploads/<name>` (PUT or POST) |
 | Health check | `http://<server>/healthz` |
+
+Size names are served from the in-memory test data, so there are no files on disk to create. KB/MB/GB are powers
+of 1000, KiB/MiB/GiB powers of 1024, a bare number is bytes, and the largest allowed is `-max-file` (default 20GB).
+Some gateways (e.g. the Comtrend WR6895) want a file name in the URL, so use the size form for all of them. Keep
+each test under 4 GiB: TR-143 byte counters are 32-bit, and a 4 GiB test overflows them.
 
 ## Files
 
