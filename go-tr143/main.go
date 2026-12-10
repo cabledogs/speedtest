@@ -1,0 +1,395 @@
+// TR-143 HTTP download/upload endpoint.
+//
+// GET  /downloads/stream    in-RAM incompressible object (default 2 GiB, sendfile)
+// GET  /downloads/<file>    static file from -dir, sendfile, Content-Length
+// PUT  /uploads/<name>      drain the body, then 200 OK
+// POST /uploads/<name>      same as PUT
+//
+// HTTP/1.1 only. No TLS, no auth, no gzip. Persistent connections stay on.
+// If systemd socket activation is present (LISTEN_FDS), that fd is used and
+// the process exits after -idle-exit so the next connection starts it again.
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func main() {
+	listen := flag.String("listen", ":80", "listen address when not socket-activated")
+	dlDir := flag.String("dir", "/var/www/tr143/downloads", "static download directory")
+	streamPath := flag.String("stream-path", "/dev/shm/tr143-stream.bin", "tmpfs file backing /downloads/stream")
+	streamSize := flag.String("stream-size", "4GiB", "size of /downloads/stream")
+	idle := flag.Duration("idle-exit", 10*time.Minute, "exit after this long with no request (0 disables)")
+	uploadStatus := flag.Int("upload-status", 200, "status written after the upload body is fully read")
+	xferTimeout := flag.Duration("transfer-timeout", 30*time.Minute, "max time for one download or upload body (0 disables)")
+	flag.Parse()
+
+	size, err := parseSize(*streamSize)
+	if err != nil {
+		log.Fatalf("stream-size: %v", err)
+	}
+	stream, err := buildStream(*streamPath, size)
+	if err != nil {
+		log.Fatalf("stream: %v", err)
+	}
+	// Only used to build/validate the file. Each request opens its own handle:
+	// handles that share one open file description share one offset, and
+	// concurrent downloads then truncate each other.
+	stream.Close()
+	log.Printf("stream ready: %s (%d bytes)", *streamPath, size)
+
+	if err := os.MkdirAll(*dlDir, 0o755); err != nil {
+		log.Fatalf("download dir: %v", err)
+	}
+
+	var last, active atomic.Int64
+	touch := func() { last.Store(time.Now().UnixNano()) }
+	touch()
+	// track marks a transfer in flight so idle-exit never kills one, and
+	// gives this one transfer its own -transfer-timeout deadline.
+	track := func(w http.ResponseWriter) func() {
+		touch()
+		active.Add(1)
+		if *xferTimeout > 0 {
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(*xferTimeout))
+			_ = rc.SetWriteDeadline(time.Now().Add(*xferTimeout))
+		}
+		return func() { active.Add(-1); touch() }
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprintf(w, "ok stream=%d\n", size)
+	})
+	mux.HandleFunc("/downloads/stream", func(w http.ResponseWriter, r *http.Request) {
+		defer track(w)()
+		serveStream(w, r, *streamPath)
+	})
+	mux.HandleFunc("/downloads/", func(w http.ResponseWriter, r *http.Request) {
+		defer track(w)()
+		serveFile(w, r, *dlDir)
+	})
+	mux.HandleFunc("/uploads/", func(w http.ResponseWriter, r *http.Request) {
+		defer track(w)()
+		serveUpload(w, r, *uploadStatus)
+	})
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		// No server-wide Read/WriteTimeout: a 4 GiB object on a 100 Mbit tier
+		// takes ~6 min and would be cut off mid-transfer. Transfers get
+		// -transfer-timeout per request instead (see track).
+		IdleTimeout:    90 * time.Second,
+		MaxHeaderBytes: 1 << 16,
+		// Non-nil empty map keeps HTTP/2 off. TR-143 is HTTP/1.0 or 1.1 only.
+		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
+		ErrorLog:     log.New(os.Stderr, "http: ", log.LstdFlags),
+	}
+
+	ln, activated, err := listenOrActivate(*listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("listening on %s socket-activated=%v dir=%s", ln.Addr(), activated, *dlDir)
+
+	ctx, stop := signalCtx()
+	defer stop()
+	// Serve returns as soon as Shutdown starts; wait for Shutdown to drain
+	// in-flight transfers before main returns and the process exits.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-ctx.Done():
+			sh, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(sh)
+		case <-idleWait(ctx, *idle, &last, &active):
+			log.Printf("idle for %s, exiting", *idle)
+			_ = srv.Shutdown(context.Background())
+		}
+	}()
+
+	err = srv.Serve(ln)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+	<-done
+}
+
+// countingWriter logs how many body bytes actually went out. It forwards
+// ReadFrom so the copy from the stream file still uses sendfile.
+type countingWriter struct {
+	http.ResponseWriter
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.ResponseWriter.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (c *countingWriter) ReadFrom(r io.Reader) (int64, error) {
+	n, err := c.ResponseWriter.(io.ReaderFrom).ReadFrom(r)
+	c.n += n
+	return n, err
+}
+
+func (c *countingWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
+
+func serveLogged(w http.ResponseWriter, r *http.Request, f *os.File, name string, mod time.Time) {
+	st, err := f.Stat()
+	if err != nil {
+		http.Error(w, "stat", http.StatusInternalServerError)
+		return
+	}
+	cw := &countingWriter{ResponseWriter: w}
+	start := time.Now()
+	http.ServeContent(cw, r, name, mod, f)
+	if r.Method == http.MethodHead {
+		return
+	}
+	el := time.Since(start)
+	mbps := float64(cw.n*8) / el.Seconds() / 1e6
+	status := "complete"
+	if cw.n < st.Size() && r.Header.Get("Range") == "" {
+		status = "SHORT"
+	}
+	log.Printf("GET %s from %s %d/%d bytes in %s %.0f Mbit/s %s",
+		r.URL.Path, r.RemoteAddr, cw.n, st.Size(), el.Round(time.Millisecond), mbps, status)
+}
+
+func serveStream(w http.ResponseWriter, r *http.Request, streamPath string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	// A fresh open() gives this request its own file offset. (syscall.Dup
+	// shares the offset with every other request: concurrent downloads then
+	// move each other's position and get cut short.)
+	f, err := os.Open(streamPath)
+	if err != nil {
+		http.Error(w, "stream", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Accept-Ranges", "none")
+	serveLogged(w, r, f, "stream.bin", time.Time{})
+}
+
+func serveFile(w http.ResponseWriter, r *http.Request, dir string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	rel := strings.TrimPrefix(path.Clean(r.URL.Path), "/downloads/")
+	if rel == "" || rel == "." || strings.Contains(rel, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	full := filepath.Join(dir, filepath.FromSlash(rel))
+	f, err := os.Open(full)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	serveLogged(w, r, f, st.Name(), st.ModTime())
+}
+
+func serveUpload(w http.ResponseWriter, r *http.Request, status int) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	start := time.Now()
+	n, err := discard(r.Body)
+	r.Body.Close()
+	if err != nil {
+		log.Printf("%s %s from %s discarded %d err %v", r.Method, r.URL.Path, r.RemoteAddr, n, err)
+		http.Error(w, "read", http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Length", "0")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	log.Printf("%s %s from %s %d bytes in %s -> %d", r.Method, r.URL.Path, r.RemoteAddr, n, time.Since(start).Round(time.Millisecond), status)
+}
+
+func discard(r io.Reader) (int64, error) {
+	buf := make([]byte, 1<<20)
+	return io.CopyBuffer(io.Discard, r, buf)
+}
+
+func buildStream(path string, size int64) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil && !os.IsExist(err) {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if st.Size() == size {
+		return f, nil
+	}
+	if err := f.Truncate(0); err != nil {
+		f.Close()
+		return nil, err
+	}
+	block := make([]byte, 1<<20)
+	rf, err := os.Open("/dev/urandom")
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	_, rerr := io.ReadFull(rf, block)
+	rf.Close()
+	if rerr != nil {
+		f.Close()
+		return nil, rerr
+	}
+	bw := bufio.NewWriterSize(f, 1<<20)
+	var written int64
+	for written < size {
+		n := int64(len(block))
+		if size-written < n {
+			n = size - written
+		}
+		if _, err := bw.Write(block[:n]); err != nil {
+			f.Close()
+			return nil, err
+		}
+		written += n
+	}
+	if err := bw.Flush(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func listenOrActivate(addr string) (net.Listener, bool, error) {
+	pid := strconv.Itoa(os.Getpid())
+	if os.Getenv("LISTEN_PID") == pid && os.Getenv("LISTEN_FDS") != "" {
+		f := os.NewFile(3, "systemd-listen-fd")
+		ln, err := net.FileListener(f)
+		f.Close()
+		if err != nil {
+			return nil, true, err
+		}
+		return ln, true, nil
+	}
+	lc := net.ListenConfig{Control: controlTCP}
+	ln, err := lc.Listen(context.Background(), "tcp", addr)
+	return ln, false, err
+}
+
+func controlTCP(network, address string, c syscall.RawConn) error {
+	return c.Control(func(fd uintptr) {
+		_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
+		// No SO_SNDBUF/SO_RCVBUF: setting them turns off kernel buffer
+		// autotuning and caps one flow at ~4 MiB per RTT (about 1 Gbit at
+		// 30 ms). Let tcp_wmem/tcp_rmem from 99-tr143.conf size them.
+	})
+}
+
+// idleWait closes the returned channel once no request has started or been
+// in flight for idle. It never fires while a transfer is running.
+func idleWait(ctx context.Context, idle time.Duration, last, active *atomic.Int64) <-chan struct{} {
+	ch := make(chan struct{})
+	if idle <= 0 {
+		return ch
+	}
+	go func() {
+		t := time.NewTicker(15 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if active.Load() == 0 && time.Since(time.Unix(0, last.Load())) > idle {
+					close(ch)
+					return
+				}
+			}
+		}
+	}()
+	return ch
+}
+
+func signalCtx() (context.Context, context.CancelFunc) {
+	return signalNotifyContext()
+}
+
+func parseSize(s string) (int64, error) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "gib"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(s, "gib")
+	case strings.HasSuffix(s, "gb"):
+		mult = 1000 * 1000 * 1000
+		s = strings.TrimSuffix(s, "gb")
+	case strings.HasSuffix(s, "g"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(s, "g")
+	case strings.HasSuffix(s, "mib"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(s, "mib")
+	case strings.HasSuffix(s, "mb"):
+		mult = 1000 * 1000
+		s = strings.TrimSuffix(s, "mb")
+	case strings.HasSuffix(s, "m"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(s, "m")
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("size must be > 0")
+	}
+	return n * mult, nil
+}

@@ -1,5 +1,7 @@
 # SEI speed test server
 
+> A Go version built for AWS (Amazon Linux, x86 or ARM) is in [`go-tr143/`](go-tr143/README.md).
+
 The far end for the TR-143 speed tests the ACS runs on customer gateways: Manual, CAF and Next Level.
 It is also ready for UDP latency tests. One Node.js file, no dependencies, installed with one command on
 a cloud server.

@@ -1,0 +1,59 @@
+# TR-143 speed test server (Go)
+
+A single static binary that serves TR-143 HTTP download and upload tests, built for the RDOF / CAF tests the
+ACS runs on single-connection gateways such as the SDG8612. Runs on Amazon Linux (x86 or ARM).
+
+| What | URL to put in ACS Settings |
+|---|---|
+| Download | `http://<server>/downloads/stream` (in-memory test file, size set by `-stream-size`) |
+| Download, fixed files | `http://<server>/downloads/<file>` (files in `/var/www/tr143/downloads`) |
+| Upload | `http://<server>/uploads/<name>` (PUT or POST) |
+| Health check | `http://<server>/healthz` |
+
+## Files
+
+| File | What it is |
+|---|---|
+| `dist/tr143-speedtest-amd64` | Ready-to-run binary for x86 instances (c7i, c6in, c5n) |
+| `dist/tr143-speedtest-arm64` | Ready-to-run binary for ARM / Graviton instances (c6gn, c7gn) |
+| `main.go`, `signal_unix.go`, `go.mod` | Source |
+| `tr143-speedtest.service`, `tr143-speedtest.socket` | systemd units (socket-activated on port 80) |
+| `99-tr143.conf` | TCP tuning for 2 Gbit single-connection tests (goes in `/etc/sysctl.d/`) |
+| `diag.sh` | Troubleshooting: run during a test if downloads are slow |
+| `schedule.csv` | Reference: 50 gateways, one test slot each per hour |
+
+## Install
+
+Check which binary the instance needs with `uname -m`: `x86_64` uses `-amd64`, `aarch64` uses `-arm64`.
+
+```bash
+sudo install -m 755 dist/tr143-speedtest-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') /usr/local/bin/tr143-speedtest
+sudo cp tr143-speedtest.service tr143-speedtest.socket /etc/systemd/system/
+sudo cp 99-tr143.conf /etc/sysctl.d/ && sudo sysctl -p /etc/sysctl.d/99-tr143.conf
+sudo systemctl daemon-reload && sudo systemctl enable --now tr143-speedtest.socket
+sudo reboot   # once, so the fq setting reaches the network card
+```
+
+After the reboot, warm it up (builds the test file in memory) and check it:
+
+```bash
+curl http://localhost/healthz
+```
+
+The test file lives in `/dev/shm`, which is half the instance's RAM. Set `-stream-size` in the service file so it
+fits: `2500mb` (about 10 s at 2 Gbit) needs an 8 GB instance.
+
+## Build from source
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/tr143-speedtest-amd64 .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/tr143-speedtest-arm64 .
+```
+
+## Troubleshooting
+
+- **No download result when tests overlap:** fixed here; older builds shared one file offset between downloads.
+- **Downloads stop near 1 Gbit while uploads reach 2 Gbit:** run `sudo bash diag.sh` during a download test.
+  Usually `99-tr143.conf` isn't loaded or an old build is installed.
+- **A test was cut short:** `journalctl -u tr143-speedtest | grep SHORT`
+- **AWS throttled the instance:** `ethtool -S ens5 | grep allowance_exceeded` (all should be 0)

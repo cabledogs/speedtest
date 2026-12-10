@@ -1,0 +1,14 @@
+[Unit]
+Description=TR-143 speedtest socket
+
+[Socket]
+ListenStream=80
+NoDelay=true
+FreeBind=true
+ReusePort=false
+Service=tr143-speedtest.service
+# Accept a burst of CPE connections without dropping the listen queue.
+Backlog=1024
+
+[Install]
+WantedBy=sockets.target
