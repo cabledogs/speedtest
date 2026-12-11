@@ -43,6 +43,9 @@ import (
 	"time"
 )
 
+// version is printed at start-up, so the log shows which build is running
+const version = "2026-12-11d (uploads answered when the gateway stops)"
+
 func main() {
 	listen := flag.String("listen", ":80", "listen address when not socket-activated")
 	dlDir := flag.String("dir", "/var/www/tr143/downloads", "static download directory")
@@ -159,7 +162,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("listening on %s socket-activated=%v dir=%s", ln.Addr(), activated, *dlDir)
+	log.Printf("tr143-speedtest %s listening on %s socket-activated=%v dir=%s", version, ln.Addr(), activated, *dlDir)
 
 	ctx, stop := signalCtx()
 	defer stop()
