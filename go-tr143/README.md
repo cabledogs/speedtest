@@ -10,7 +10,7 @@ ACS runs on single-connection gateways such as the SDG8612. Runs on Amazon Linux
 | Download, by size | `http://<server>/downloads/2500MB.bin` (any size: `125MB.bin`, `1GB.bin`, `2500MB.bin` …) |
 | Download, stream | `http://<server>/downloads/stream` (size set by `-stream-size`) |
 | Download, your own files | `http://<server>/downloads/<file>` (files in `/var/www/tr143/downloads`; a real file wins over a size name) |
-| Upload | `http://<server>/uploads/<name>` (PUT or POST). Answers 200 when the body is complete, or 2 s after the gateway stops sending (timed uploads; `-upload-idle`) |
+| Upload | `http://<server>/uploads/<name>` (PUT or POST). Answers 200 when the body is complete, when the gateway closes its side early, or 2 s after it stops sending (timed uploads; `-upload-idle`) |
 | Health check | `http://<server>/healthz` |
 
 Size names are served from the in-memory test data, so there are no files on disk to create. KB/MB/GB are powers

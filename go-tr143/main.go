@@ -382,6 +382,12 @@ func serveUpload(w http.ResponseWriter, r *http.Request, status int, idle time.D
 				how = fmt.Sprintf("stopped early (no data for %s; %s announced)", idle, contentLen(r))
 				break
 			}
+			// the gateway closed its sending side when its time was up: still answer, as the TR-143 test expects
+			if n > 0 && (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || isReset(err)) {
+				how = fmt.Sprintf("stopped early (gateway closed after sending; %s announced; %v)", contentLen(r), err)
+				idle = 0
+				break
+			}
 			log.Printf("%s %s from %s discarded %d err %v", r.Method, r.URL.Path, r.RemoteAddr, n, err)
 			http.Error(w, "read", http.StatusBadRequest)
 			return
@@ -399,6 +405,10 @@ func serveUpload(w http.ResponseWriter, r *http.Request, status int, idle time.D
 	w.WriteHeader(status)
 	log.Printf("%s %s from %s %d bytes in %s %.0f Mbit/s %s -> %d", r.Method, r.URL.Path, r.RemoteAddr, n,
 		el.Round(time.Millisecond), float64(n*8)/el.Seconds()/1e6, how, status)
+}
+
+func isReset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 func contentLen(r *http.Request) string {
