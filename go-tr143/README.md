@@ -72,7 +72,7 @@ service tr143_speedtest start
 fetch -o /dev/null http://localhost/healthz && tail /var/log/tr143-speedtest.log
 ```
 
-- **Settings:** change the server's options with `sysrc tr143_speedtest_flags="-listen :80 -stream-size 2500mb -idle-exit 0"`, then `service tr143_speedtest restart`. Keep `-idle-exit 0`: there is no socket activation to start it again.
+- **Settings:** change the server's options with `sysrc tr143_speedtest_args="-listen :80 -stream-size 2500mb -idle-exit 0"`, then `service tr143_speedtest restart`. Use `_args`, not `_flags`: FreeBSD hands `_flags` to daemon(8) itself, which fails with "unrecognized syslog facility". Keep `-idle-exit 0`: there is no socket activation to start it again.
 - **Keeping the test data in RAM:** `/tmp` is on disk unless it's a tmpfs. Either way it stays in the file cache once read, if the machine has a few GB of RAM free. To force RAM, add `tmpfs /tmp tmpfs rw,mode=1777 0 0` to `/etc/fstab` and reboot.
 - **Log:** `/var/log/tr143-speedtest.log` (each test's bytes, time, Mbit/s and how it ended).
 - **Restarts:** daemon(8) restarts the server if it stops.
