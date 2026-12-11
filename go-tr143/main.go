@@ -56,6 +56,7 @@ func main() {
 	streamSize := flag.String("stream-size", "4GiB", "size of /downloads/stream")
 	idle := flag.Duration("idle-exit", 10*time.Minute, "exit after this long with no request (0 disables)")
 	uploadStatus := flag.Int("upload-status", 200, "status written after the upload body is fully read")
+	uploadIdle := flag.Duration("upload-idle", 2*time.Second, "answer an upload this long after its data stops, even if the body isn't complete (time-based TR-143 uploads stop early)")
 	timedMaxStr := flag.String("timed-max", "2000000000", "most bytes one <N>s.bin download sends (WR6895: its counter overflows at 2 GiB)")
 	maxFileStr := flag.String("max-file", "20GB", "largest <size>.bin served (bigger names get 404)")
 	xferTimeout := flag.Duration("transfer-timeout", 30*time.Minute, "max time for one download or upload body (0 disables)")
@@ -138,7 +139,7 @@ func main() {
 	})
 	mux.HandleFunc("/uploads/", func(w http.ResponseWriter, r *http.Request) {
 		defer track(w)()
-		serveUpload(w, r, *uploadStatus)
+		serveUpload(w, r, *uploadStatus, *uploadIdle)
 	})
 
 	srv := &http.Server{
@@ -348,28 +349,63 @@ func serveSized(w http.ResponseWriter, r *http.Request, streamPath string, objSi
 		r.URL.Path, r.RemoteAddr, cw.n, n, el.Round(time.Millisecond), float64(cw.n*8)/el.Seconds()/1e6, status)
 }
 
-func serveUpload(w http.ResponseWriter, r *http.Request, status int) {
+// serveUpload reads and drops the body, then answers. A time-based TR-143 upload (e.g. 12 s) announces a large
+// Content-Length, sends for its duration, stops, and waits for the answer: so once data has stopped arriving for
+// idle, the upload is answered as finished even though the body is short. Without this the gateway waits out its
+// own timeout and reports Error_Timeout.
+func serveUpload(w http.ResponseWriter, r *http.Request, status int, idle time.Duration) {
 	if r.Method != http.MethodPut && r.Method != http.MethodPost {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
 		return
 	}
 	start := time.Now()
-	n, err := discard(r.Body)
-	r.Body.Close()
-	if err != nil {
-		log.Printf("%s %s from %s discarded %d err %v", r.Method, r.URL.Path, r.RemoteAddr, n, err)
-		http.Error(w, "read", http.StatusBadRequest)
-		return
+	rc := http.NewResponseController(w)
+	buf := make([]byte, 1<<20)
+	var n int64
+	how := "complete"
+	for {
+		if idle > 0 {
+			wait := idle
+			if n == 0 {
+				wait = 30 * time.Second // allow for a slow start before the first byte
+			}
+			_ = rc.SetReadDeadline(time.Now().Add(wait))
+		}
+		k, err := r.Body.Read(buf)
+		n += int64(k)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && n > 0 {
+				how = fmt.Sprintf("stopped early (no data for %s; %s announced)", idle, contentLen(r))
+				break
+			}
+			log.Printf("%s %s from %s discarded %d err %v", r.Method, r.URL.Path, r.RemoteAddr, n, err)
+			http.Error(w, "read", http.StatusBadRequest)
+			return
+		}
+	}
+	el := time.Since(start)
+	if how != "complete" {
+		el -= idle // the gateway stopped sending idle ago
 	}
 	w.Header().Set("Content-Length", "0")
 	w.Header().Set("Cache-Control", "no-store")
+	if how != "complete" {
+		w.Header().Set("Connection", "close") // the rest of the announced body is never coming
+	}
 	w.WriteHeader(status)
-	log.Printf("%s %s from %s %d bytes in %s -> %d", r.Method, r.URL.Path, r.RemoteAddr, n, time.Since(start).Round(time.Millisecond), status)
+	log.Printf("%s %s from %s %d bytes in %s %.0f Mbit/s %s -> %d", r.Method, r.URL.Path, r.RemoteAddr, n,
+		el.Round(time.Millisecond), float64(n*8)/el.Seconds()/1e6, how, status)
 }
 
-func discard(r io.Reader) (int64, error) {
-	buf := make([]byte, 1<<20)
-	return io.CopyBuffer(io.Discard, r, buf)
+func contentLen(r *http.Request) string {
+	if r.ContentLength < 0 {
+		return "no length"
+	}
+	return strconv.FormatInt(r.ContentLength, 10) + " bytes"
 }
 
 func buildStream(path string, size int64) (*os.File, error) {

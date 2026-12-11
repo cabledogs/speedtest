@@ -10,7 +10,7 @@ ACS runs on single-connection gateways such as the SDG8612. Runs on Amazon Linux
 | Download, by size | `http://<server>/downloads/2500MB.bin` (any size: `125MB.bin`, `1GB.bin`, `2500MB.bin` …) |
 | Download, stream | `http://<server>/downloads/stream` (size set by `-stream-size`) |
 | Download, your own files | `http://<server>/downloads/<file>` (files in `/var/www/tr143/downloads`; a real file wins over a size name) |
-| Upload | `http://<server>/uploads/<name>` (PUT or POST) |
+| Upload | `http://<server>/uploads/<name>` (PUT or POST). Answers 200 when the body is complete, or 2 s after the gateway stops sending (timed uploads; `-upload-idle`) |
 | Health check | `http://<server>/healthz` |
 
 Size names are served from the in-memory test data, so there are no files on disk to create. KB/MB/GB are powers
@@ -91,5 +91,7 @@ CGO_ENABLED=0 GOOS=freebsd GOARCH=arm64 go build -trimpath -o dist/tr143-speedte
 - **No download result when tests overlap:** fixed here; older builds shared one file offset between downloads.
 - **Downloads stop near 1 Gbit while uploads reach 2 Gbit:** run `sudo bash diag.sh` during a download test.
   Usually `99-tr143.conf` isn't loaded or an old build is installed.
+- **Upload Error_Timeout after ~12 s:** fixed here. A timed upload announces a large length and stops early;
+  older builds waited for the rest. The log now says `stopped early` for these.
 - **A test was cut short:** `journalctl -u tr143-speedtest | grep SHORT`
 - **AWS throttled the instance:** `ethtool -S ens5 | grep allowance_exceeded` (all should be 0)
