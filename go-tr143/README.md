@@ -5,7 +5,9 @@ ACS runs on single-connection gateways such as the SDG8612. Runs on Amazon Linux
 
 | What | URL to put in ACS Settings |
 |---|---|
-| Download, by size (recommended) | `http://<server>/downloads/2500MB.bin` (any size: `125MB.bin`, `1GB.bin`, `2500MB.bin` …) |
+| Download, timed | `http://<server>/downloads/12s.bin`: streams for 12 seconds (1–60), then closes. Stops early at `-timed-max` bytes (default 2000000000, for the WR6895) |
+| Download, timed with its own limit | `http://<server>/downloads/12s-3300000000.bin`: 12 seconds or that many bytes, whichever first. In the ACS: `.../downloads/12s-{size}.bin` |
+| Download, by size | `http://<server>/downloads/2500MB.bin` (any size: `125MB.bin`, `1GB.bin`, `2500MB.bin` …) |
 | Download, stream | `http://<server>/downloads/stream` (size set by `-stream-size`) |
 | Download, your own files | `http://<server>/downloads/<file>` (files in `/var/www/tr143/downloads`; a real file wins over a size name) |
 | Upload | `http://<server>/uploads/<name>` (PUT or POST) |
@@ -15,6 +17,11 @@ Size names are served from the in-memory test data, so there are no files on dis
 of 1000, KiB/MiB/GiB powers of 1024, a bare number is bytes, and the largest allowed is `-max-file` (default 20GB).
 Some gateways (e.g. the Comtrend WR6895) want a file name in the URL, so use the size form for all of them. Keep
 each test under 4 GiB: TR-143 byte counters are 32-bit, and a 4 GiB test overflows them.
+
+**Timed downloads** send no `Content-Length`: the gateway reads until the server closes the connection, and that
+close is the end of the file. The 12 seconds are measured at the server; the gateway's own timing (BOM/EOM) is what
+gives its result, so the speed is right even if the stream ends on the byte limit first. The log line says which
+ended it: `ended by time` or `ended by byte limit`.
 
 ## Files
 

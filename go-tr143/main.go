@@ -6,6 +6,12 @@
 //
 //	for CPEs that want a file name in the URL; a real file of that name in -dir wins
 //
+// GET  /downloads/<N>s.bin   timed: streams for N seconds (1-60, e.g. 12s.bin) or -timed-max bytes, whichever comes
+//
+//	first, then closes the connection. No Content-Length, so the close is the end of file.
+//
+// GET  /downloads/<N>s-<bytes>.bin the same with its own byte limit (e.g. 12s-3300000000.bin), up to -max-file
+//
 // PUT  /uploads/<name>      drain the body, then 200 OK
 // POST /uploads/<name>      same as PUT
 //
@@ -43,6 +49,7 @@ func main() {
 	streamSize := flag.String("stream-size", "4GiB", "size of /downloads/stream")
 	idle := flag.Duration("idle-exit", 10*time.Minute, "exit after this long with no request (0 disables)")
 	uploadStatus := flag.Int("upload-status", 200, "status written after the upload body is fully read")
+	timedMaxStr := flag.String("timed-max", "2000000000", "most bytes one <N>s.bin download sends (WR6895: its counter overflows at 2 GiB)")
 	maxFileStr := flag.String("max-file", "20GB", "largest <size>.bin served (bigger names get 404)")
 	xferTimeout := flag.Duration("transfer-timeout", 30*time.Minute, "max time for one download or upload body (0 disables)")
 	flag.Parse()
@@ -56,6 +63,10 @@ func main() {
 		log.Fatalf("max-file: %v", err)
 	}
 	maxFile := &mf
+	timedMax, err := parseSize(*timedMaxStr)
+	if err != nil {
+		log.Fatalf("timed-max: %v", err)
+	}
 	stream, err := buildStream(*streamPath, size)
 	if err != nil {
 		log.Fatalf("stream: %v", err)
@@ -101,6 +112,17 @@ func main() {
 			return
 		}
 		name := path.Base(r.URL.Path)
+		if secs, limit, ok := secondsFromName(name); ok {
+			if limit == 0 {
+				limit = timedMax
+			}
+			if limit > *maxFile {
+				http.NotFound(w, r)
+				return
+			}
+			serveTimed(w, r, *streamPath, size, secs, limit, name)
+			return
+		}
 		if n, ok := sizeFromName(name); ok && n <= *maxFile {
 			serveSized(w, r, *streamPath, size, n, name)
 			return
@@ -484,4 +506,98 @@ func parseSize(s string) (int64, error) {
 		return 0, fmt.Errorf("size must be > 0")
 	}
 	return n * mult, nil
+}
+
+// <N>s.bin: a download that lasts N seconds (1-60), stopping early at -timed-max bytes. <N>s-<bytes>.bin sets its
+// own byte limit instead, up to -max-file (the ACS fills it in per gateway as 12s-{size}.bin).
+var timedName = regexp.MustCompile(`^([0-9]{1,2})[sS](?:-([0-9]{1,15}))?\.[A-Za-z0-9]{1,8}$`)
+
+func secondsFromName(name string) (time.Duration, int64, bool) {
+	m := timedName.FindStringSubmatch(name)
+	if m == nil {
+		return 0, 0, false
+	}
+	n, _ := strconv.Atoi(m[1])
+	if n < 1 || n > 60 {
+		return 0, 0, false
+	}
+	var limit int64
+	if m[2] != "" {
+		limit, _ = strconv.ParseInt(m[2], 10, 64)
+		if limit <= 0 {
+			return 0, 0, false
+		}
+	}
+	return time.Duration(n) * time.Second, limit, true
+}
+
+// serveTimed streams the in-RAM object (looping) for d, or until max bytes, then ends the response. With no
+// Content-Length and "Transfer-Encoding: identity", Go sends no chunking and closes the connection after the
+// handler returns: the close is the end of the file. Data goes out with sendfile in pieces sized to ~100 ms at the
+// rate so far, so the stop lands close to d whatever the line speed.
+func serveTimed(w http.ResponseWriter, r *http.Request, streamPath string, objSize int64, d time.Duration, max int64, name string) {
+	f, err := os.Open(streamPath)
+	if err != nil {
+		http.Error(w, "stream", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	h.Set("Cache-Control", "no-store")
+	h.Set("Accept-Ranges", "none")
+	h.Set("Transfer-Encoding", "identity") // no chunking: the body ends when the connection closes
+	h.Set("Connection", "close")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	cw := &countingWriter{ResponseWriter: w}
+	start := time.Now()
+	end := start.Add(d)
+	_ = http.NewResponseController(w).SetWriteDeadline(end.Add(5 * time.Second)) // a stalled client can't hold us
+	var off int64
+	piece := int64(1 << 20)
+	why := "time"
+	for {
+		now := time.Now()
+		if !now.Before(end) {
+			break
+		}
+		if cw.n >= max {
+			why = "byte limit"
+			break
+		}
+		if el := now.Sub(start).Seconds(); el > 0.05 {
+			piece = int64(float64(cw.n) / el * 0.1) // ~100 ms at the rate so far
+		}
+		if piece < 256<<10 {
+			piece = 256 << 10
+		} else if piece > 64<<20 {
+			piece = 64 << 20
+		}
+		if piece > max-cw.n {
+			piece = max - cw.n
+		}
+		if off >= objSize {
+			off = 0
+		}
+		if piece > objSize-off {
+			piece = objSize - off
+		}
+		if _, err := f.Seek(off, io.SeekStart); err != nil {
+			why = "read error"
+			break
+		}
+		sent, err := io.CopyN(cw, f, piece)
+		off += sent
+		if err != nil {
+			why = "client stopped"
+			break
+		}
+	}
+	el := time.Since(start)
+	log.Printf("GET %s from %s %d bytes in %s %.0f Mbit/s timed, ended by %s",
+		r.URL.Path, r.RemoteAddr, cw.n, el.Round(time.Millisecond), float64(cw.n*8)/el.Seconds()/1e6, why)
 }
