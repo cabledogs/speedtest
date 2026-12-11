@@ -1,0 +1,27 @@
+#!/bin/sh
+#
+# FreeBSD rc.d script for the TR-143 speed test server.
+# Install: cp tr143_speedtest /usr/local/etc/rc.d/ && chmod 555 /usr/local/etc/rc.d/tr143_speedtest
+# Enable:  sysrc tr143_speedtest_enable=YES && service tr143_speedtest start
+#
+# PROVIDE: tr143_speedtest
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="tr143_speedtest"
+rcvar="tr143_speedtest_enable"
+load_rc_config $name
+
+: ${tr143_speedtest_enable:="NO"}
+# -idle-exit 0: no socket activation on FreeBSD, so the server stays up instead of exiting when idle
+: ${tr143_speedtest_flags:="-listen :80 -stream-size 2500mb -idle-exit 0"}
+: ${tr143_speedtest_log:="/var/log/tr143-speedtest.log"}
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+# daemon(8) supervises it: -r restarts it if it stops, -o keeps its log lines
+command_args="-r -P ${pidfile} -o ${tr143_speedtest_log} /usr/local/bin/tr143-speedtest ${tr143_speedtest_flags}"
+
+run_rc_command "$1"

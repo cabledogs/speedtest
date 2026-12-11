@@ -35,6 +35,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -45,7 +46,13 @@ import (
 func main() {
 	listen := flag.String("listen", ":80", "listen address when not socket-activated")
 	dlDir := flag.String("dir", "/var/www/tr143/downloads", "static download directory")
-	streamPath := flag.String("stream-path", "/dev/shm/tr143-stream.bin", "tmpfs file backing /downloads/stream")
+	// Linux keeps the object in RAM in /dev/shm. Other systems (FreeBSD) have no /dev/shm: /tmp, which is RAM when
+	// it is a tmpfs, and otherwise stays in the file cache once read.
+	defStream := "/dev/shm/tr143-stream.bin"
+	if runtime.GOOS != "linux" {
+		defStream = "/tmp/tr143-stream.bin"
+	}
+	streamPath := flag.String("stream-path", defStream, "file backing the in-RAM test data (Linux: /dev/shm, elsewhere: /tmp)")
 	streamSize := flag.String("stream-size", "4GiB", "size of /downloads/stream")
 	idle := flag.Duration("idle-exit", 10*time.Minute, "exit after this long with no request (0 disables)")
 	uploadStatus := flag.Int("upload-status", 200, "status written after the upload body is fully read")

@@ -29,6 +29,9 @@ ended it: `ended by time` or `ended by byte limit`.
 |---|---|
 | `dist/tr143-speedtest-amd64` | Ready-to-run binary for x86 instances (c7i, c6in, c5n) |
 | `dist/tr143-speedtest-arm64` | Ready-to-run binary for ARM / Graviton instances (c6gn, c7gn) |
+| `dist/tr143-speedtest-freebsd-amd64` | Ready-to-run binary for FreeBSD on x86 |
+| `dist/tr143-speedtest-freebsd-arm64` | Ready-to-run binary for FreeBSD on ARM |
+| `freebsd/tr143_speedtest`, `freebsd/sysctl-tr143.conf` | FreeBSD startup script (rc.d) and TCP tuning |
 | `main.go`, `signal_unix.go`, `go.mod` | Source |
 | `tr143-speedtest.service`, `tr143-speedtest.socket` | systemd units (socket-activated on port 80) |
 | `99-tr143.conf` | TCP tuning for 2 Gbit single-connection tests (goes in `/etc/sysctl.d/`) |
@@ -56,11 +59,31 @@ curl http://localhost/healthz
 The test file lives in `/dev/shm`, which is half the instance's RAM. Set `-stream-size` in the service file so it
 fits: `2500mb` (about 10 s at 2 Gbit) needs an 8 GB instance.
 
+## Install on FreeBSD
+
+FreeBSD has no systemd and no `/dev/shm`, so it uses an rc.d script, and the test data goes in `/tmp`. Run as root:
+
+```sh
+install -m 755 dist/tr143-speedtest-freebsd-$(uname -m | sed 's/aarch64/arm64/') /usr/local/bin/tr143-speedtest
+install -m 555 freebsd/tr143_speedtest /usr/local/etc/rc.d/
+cat freebsd/sysctl-tr143.conf >> /etc/sysctl.conf && service sysctl restart
+sysrc tr143_speedtest_enable=YES
+service tr143_speedtest start
+fetch -o /dev/null http://localhost/healthz && tail /var/log/tr143-speedtest.log
+```
+
+- **Settings:** change the server's options with `sysrc tr143_speedtest_flags="-listen :80 -stream-size 2500mb -idle-exit 0"`, then `service tr143_speedtest restart`. Keep `-idle-exit 0`: there is no socket activation to start it again.
+- **Keeping the test data in RAM:** `/tmp` is on disk unless it's a tmpfs. Either way it stays in the file cache once read, if the machine has a few GB of RAM free. To force RAM, add `tmpfs /tmp tmpfs rw,mode=1777 0 0` to `/etc/fstab` and reboot.
+- **Log:** `/var/log/tr143-speedtest.log` (each test's bytes, time, Mbit/s and how it ended).
+- **Restarts:** daemon(8) restarts the server if it stops.
+
 ## Build from source
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/tr143-speedtest-amd64 .
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/tr143-speedtest-arm64 .
+CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -o dist/tr143-speedtest-freebsd-amd64 .
+CGO_ENABLED=0 GOOS=freebsd GOARCH=arm64 go build -trimpath -o dist/tr143-speedtest-freebsd-arm64 .
 ```
 
 ## Troubleshooting
